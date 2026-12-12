@@ -1,0 +1,28 @@
+[project]
+name = "rag-homework"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "dotenv>=0.9.9",
+    "langchain>=1.6.0",
+    "langchain-community>=0.4.2",
+    "langchain-openai>=1.8.9",
+    "langchain-pinecone>=0.2.13",
+    "langchain-text-splitters>=1.2.0",
+    "lxml>=6.2.1",
+    "pillow>=13.0.0",
+    "pinecone>=6,<8",
+    "pymupdf>=1.28.2",
+    "pypdf>=7.3.1",
+    "pytesseract>=0.3.13",
+]
+
+[project.scripts]
+rag-homework = "rag_homework:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
