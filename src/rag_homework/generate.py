@@ -68,7 +68,3 @@ def main():
         ]
     )
     return json.dumps(response.model_dump(), indent=4)
-
-
-if __name__ == "__main__":
-    print(main())
