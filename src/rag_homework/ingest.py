@@ -1,4 +1,5 @@
 import os
+from collections import defaultdict
 from pathlib import Path
 
 import pymupdf
@@ -12,9 +13,10 @@ from langchain_community.document_loaders import (
 from langchain_openai import OpenAIEmbeddings
 from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langsmith import traceable
 from PIL import Image
 
-from vector_store.vector import create_index
+from vector_store.vector import PINECONE_NAMESPACE, create_index
 
 load_dotenv()
 
@@ -26,6 +28,27 @@ loaders = {
 }
 
 
+def generate_chunk_ids(chunks: list) -> list[str]:
+    counters = defaultdict(int)
+    ids = []
+
+    for chunk in chunks:
+        doc_id = chunk.metadata["doc_id"]
+        chunk_index = counters[doc_id]
+
+        chunk_id = f"{doc_id}:{chunk_index}"
+
+        ids.append(chunk_id)
+        counters[doc_id] += 1
+
+    return ids
+
+
+@traceable(
+    name="OCR Extraction",
+    run_type="chain",
+    process_outputs=lambda text: {"character_count": len(text)},
+)
 def extract_with_ocr(file_path, page_number):
     with pymupdf.open(file_path) as pdf:
         pages = pdf[page_number]
@@ -43,6 +66,16 @@ def extract_with_ocr(file_path, page_number):
         return text
 
 
+@traceable(
+    name="Load Documents",
+    run_type="chain",
+    process_outputs=lambda docs: {
+        "document_count": len(docs),
+        "ocr_count": sum(
+            doc.metadata.get("extraction_method") == "ocr" for doc in docs
+        ),
+    },
+)
 def load_documents(corpus_path: Path) -> list:
     documents = []
 
@@ -67,6 +100,18 @@ def load_documents(corpus_path: Path) -> list:
     return documents
 
 
+@traceable(
+    name="Chunk Documents",
+    run_type="chain",
+    process_inputs=lambda inputs: {
+        "document_count": len(inputs["documents"]),
+        "chunk_size": 1000,
+        "chunk_overlap": 200,
+    },
+    process_outputs=lambda chunks: {
+        "chunk_count": len(chunks),
+    },
+)
 def chunk_documents(documents: list, corpus_path: Path) -> list:
 
     text_splitter = RecursiveCharacterTextSplitter(
@@ -84,12 +129,15 @@ def chunk_documents(documents: list, corpus_path: Path) -> list:
     return chunks
 
 
-def ingest(corpus_path: Path):
-
-    documents = load_documents(corpus_path)
-
-    chunks = chunk_documents(documents, corpus_path)
-
+@traceable(
+    name="Embed and Store Documents",
+    run_type="chain",
+    process_inputs=lambda inputs: {
+        "chunk_count": len(inputs["chunks"]),
+        "embedding_model": "text-embedding-3-small",
+    },
+)
+def embed_and_store(chunks: list):
     index = create_index()
 
     embeddings = OpenAIEmbeddings(
@@ -101,8 +149,33 @@ def ingest(corpus_path: Path):
         embedding=embeddings,
     )
 
-    vector_store.add_documents(chunks)
+    chunk_ids = generate_chunk_ids(chunks)
+
+    ids = vector_store.add_documents(
+        documents=chunks,
+        ids=chunk_ids,
+        namespace=PINECONE_NAMESPACE,
+    )
+
+    return {"indexed_chunks": len(ids)}
+
+
+@traceable(name="Ingestion Pipeline", run_type="chain")
+def ingest(corpus_path: Path):
+
+    documents = load_documents(corpus_path)
+
+    chunks = chunk_documents(documents, corpus_path)
+
+    result = embed_and_store(chunks)
+
+    return {
+        "documents": len(documents),
+        "chunks": len(chunks),
+        "indexed_chunks": result["indexed_chunks"],
+    }
 
 
 if __name__ == "__main__":
-    ingest(Path("corpus"))
+    result = ingest(Path("corpus"))
+    print(result)

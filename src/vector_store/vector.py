@@ -7,6 +7,8 @@ from pinecone import Pinecone, ServerlessSpec
 
 load_dotenv()
 
+PINECONE_NAMESPACE = "checkpoint-3"
+
 pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
 
 
@@ -32,4 +34,5 @@ embeddings = OpenAIEmbeddings(
 vector_store = PineconeVectorStore(
     index=index,
     embedding=embeddings,
+    namespace=PINECONE_NAMESPACE,
 )

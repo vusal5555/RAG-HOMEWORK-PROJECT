@@ -17,7 +17,7 @@ You can use the following context to answer the question:
 
 Answer only using the provided context.
 
-Sources:
+Sources:§
 - Return only document IDs that directly support your answer.
 - Never invent source IDs.
 
