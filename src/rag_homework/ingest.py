@@ -1,4 +1,5 @@
 import os
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -26,6 +27,25 @@ loaders = {
     ".md": TextLoader,
     ".html": BSHTMLLoader,
 }
+
+
+def redact_pii(text: str) -> str:
+    email_pattern = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    ssn_pattern = r"\b\d{3}-\d{2}-\d{4}\b"
+    credit_card_pattern = r"\b(?:\d[ -]?){12,18}\d\b"
+    us_phone_pattern = r"(?<!\d)(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}(?!\d)"
+
+    regex_patterns = {
+        email_pattern: "[EMAIL]",
+        ssn_pattern: "[SSN]",
+        credit_card_pattern: "[CREDIT_CARD]",
+        us_phone_pattern: "[US_PHONE]",
+    }
+
+    for pattern, replacement in regex_patterns.items():
+        text = re.sub(pattern, replacement, text)
+
+    return text
 
 
 def generate_chunk_ids(chunks: list) -> list[str]:
@@ -96,6 +116,8 @@ def load_documents(corpus_path: Path) -> list:
                 )
 
                 doc.metadata["extraction_method"] = "ocr"
+    for doc in documents:
+        doc.page_content = redact_pii(doc.page_content)
 
     return documents
 
