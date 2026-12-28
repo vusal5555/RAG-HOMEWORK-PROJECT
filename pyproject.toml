@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "arize-phoenix>=23.3.0",
+    "arize-phoenix-otel>=0.17.4",
     "beautifulsoup4>=4.15.0",
     "dotenv>=0.9.9",
     "langchain>=1.6.0",
@@ -14,6 +16,7 @@ dependencies = [
     "langchain-text-splitters>=1.2.0",
     "langsmith>=0.16.12",
     "lxml>=6.2.1",
+    "openinference-instrumentation-langchain>=0.1.94",
     "pillow>=13.0.0",
     "pinecone>=6,<8",
     "pymupdf>=1.28.2",

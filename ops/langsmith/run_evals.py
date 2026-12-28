@@ -36,7 +36,7 @@ async def run_evals():
             custom_judge,
             evaluate_faithfulness,
         ],
-        experiment_prefix="helix-rag-evaluation-v1",
+        experiment_prefix="helix-rag-evaluation-v2",
         max_concurrency=1,
         metadata={
             "model": "gpt-6-luna",
@@ -45,6 +45,14 @@ async def run_evals():
             "namespace": "checkpoint-3",
         },
     )
+
+
+# async def reevaluate_csm():
+#     await client.aevaluate(
+#         "71a2abc4-2514-4da2-b3f7-6ea236f1d207",
+#         evaluators=[custom_judge],
+#         max_concurrency=1,
+#     )
 
 
 if __name__ == "__main__":
