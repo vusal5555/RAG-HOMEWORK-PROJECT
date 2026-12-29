@@ -1,11 +1,13 @@
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import great_expectations as gx
 import pandas as pd
+from expectations import create_embeddings_suite
 from langchain_core.documents import Document
 
-from ops.data_quality.expectations import create_expectation_suite
-from src.rag_homework.ingest import chunk_documents, generate_chunk_ids, load_documents
+from rag_homework.ingest import generate_chunk_ids
 
 
 def prepare_dataframe(chunks: list[Document]) -> pd.DataFrame:
@@ -73,15 +75,32 @@ def run_validation(df: pd.DataFrame, suite: gx.ExpectationSuite, context):
     return result
 
 
+def save_validation_result(result, filename: str):
+    path = Path("ops/data_quality/results")
+    path.mkdir(parents=True, exist_ok=True)
+
+    results = {
+        "success": result.success,
+        "statistics": result.statistics,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+
+    with open(path / f"{filename}.json", "w") as f:
+        json.dump(results, f, indent=4)
+
+
 if __name__ == "__main__":
-    document_path = Path("corpus")
-    documents = load_documents(document_path)
-    chunks = chunk_documents(documents, document_path)
-    df = prepare_dataframe(chunks)
+    # document_path = Path("corpus")
+    # documents = load_documents(document_path)
+    # chunks = chunk_documents(documents, document_path)
+    # df = prepare_dataframe(chunks)
+
+    chunk_ids = ["chunk_1", "chunk_2"]
+    embeddings = [[0.0] * 1536, [0.0] * 768]
+    df = prepare_embedding_dataframe(chunk_ids, embeddings)
 
     context = gx.get_context(mode="ephemeral")
-    suite = create_expectation_suite()
+    suite = create_embeddings_suite()
     result = run_validation(df, suite, context)
 
-    print(result.success)
-    print(result.statistics)
+    save_validation_result(result, "embedding_validation_failure")

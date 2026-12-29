@@ -7,8 +7,8 @@ from pinecone import Pinecone, ServerlessSpec
 
 load_dotenv()
 
-PINECONE_NAMESPACE = "checkpoint-3"
 
+PINECONE_NAMESPACE = os.getenv("PINECONE_NAMESPACE")
 pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
 
 

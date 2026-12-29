@@ -6,6 +6,7 @@ from ops.langsmith.evaluators.answer_relevancy import evaluate_answer_relevancy
 from ops.langsmith.evaluators.custom_csm import custom_judge
 from ops.langsmith.evaluators.failthfullness import evaluate_faithfulness
 from src.rag_homework.pipeline import main
+from vector_store.vector import PINECONE_NAMESPACE
 
 client = Client()
 
@@ -41,18 +42,9 @@ async def run_evals():
         metadata={
             "model": "gpt-6-luna",
             "retrieval_strategy": "reranking",
-            "namespace": "helix-rag-v1.0",
-            "namespace": "checkpoint-3",
+            "namespace": PINECONE_NAMESPACE,
         },
     )
-
-
-# async def reevaluate_csm():
-#     await client.aevaluate(
-#         "71a2abc4-2514-4da2-b3f7-6ea236f1d207",
-#         evaluators=[custom_judge],
-#         max_concurrency=1,
-#     )
 
 
 if __name__ == "__main__":

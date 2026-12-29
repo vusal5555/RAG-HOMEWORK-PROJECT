@@ -3,6 +3,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+import great_expectations as gx
 import pymupdf
 import pytesseract
 from dotenv import load_dotenv
@@ -12,11 +13,20 @@ from langchain_community.document_loaders import (
     TextLoader,
 )
 from langchain_openai import OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langsmith import traceable
 from PIL import Image
 
+from ops.data_quality.expectations import (
+    create_embeddings_suite,
+    create_expectation_suite,
+)
+from ops.data_quality.validation import (
+    prepare_dataframe,
+    prepare_embedding_dataframe,
+    run_validation,
+    save_validation_result,
+)
 from vector_store.vector import PINECONE_NAMESPACE, create_index
 
 load_dotenv()
@@ -159,27 +169,50 @@ def chunk_documents(documents: list, corpus_path: Path) -> list:
         "embedding_model": "text-embedding-3-small",
     },
 )
-def embed_and_store(chunks: list):
-    index = create_index()
+def embed_and_store(chunks: list, chunk_ids: list[str], context):
 
-    embeddings = OpenAIEmbeddings(
+    namespace = PINECONE_NAMESPACE
+
+    embeddings_model = OpenAIEmbeddings(
         model="text-embedding-3-small", api_key=os.getenv("OPENAI_API_KEY")
     )
 
-    vector_store = PineconeVectorStore(
-        index=index,
-        embedding=embeddings,
+    texts = [chunk.page_content for chunk in chunks]
+
+    embeddings = embeddings_model.embed_documents(texts)
+
+    embeddings_df = prepare_embedding_dataframe(chunk_ids, embeddings)
+
+    suite = create_embeddings_suite()
+    response = run_validation(embeddings_df, suite, context)
+
+    save_validation_result(response, "embedding_validation")
+
+    if not response.success:
+        raise ValueError("Embedding validation failed")
+
+    index = create_index()
+
+    vectors = []
+
+    for chunk, chunk_id, embedding in zip(chunks, chunk_ids, embeddings, strict=True):
+        vector = {
+            "id": chunk_id,
+            "values": embedding,
+            "metadata": {
+                **chunk.metadata,
+                "text": chunk.page_content,
+            },
+        }
+        vectors.append(vector)
+
+    result = index.upsert(
+        vectors=vectors,
+        namespace=namespace,
+        batch_size=100,
     )
 
-    chunk_ids = generate_chunk_ids(chunks)
-
-    ids = vector_store.add_documents(
-        documents=chunks,
-        ids=chunk_ids,
-        namespace=PINECONE_NAMESPACE,
-    )
-
-    return {"indexed_chunks": len(ids)}
+    return {"indexed_chunks": result.upserted_count}
 
 
 @traceable(name="Ingestion Pipeline", run_type="chain")
@@ -189,7 +222,21 @@ def ingest(corpus_path: Path):
 
     chunks = chunk_documents(documents, corpus_path)
 
-    result = embed_and_store(chunks)
+    chunk_ids = generate_chunk_ids(chunks)
+
+    context = gx.get_context(mode="ephemeral")
+
+    df = prepare_dataframe(chunks, chunk_ids)
+
+    suite = create_expectation_suite()
+    response = run_validation(df, suite, context)
+
+    save_validation_result(response, "chunk_validation")
+
+    if not response.success:
+        raise ValueError("Chunk validation failed")
+
+    result = embed_and_store(chunks, chunk_ids, context)
 
     return {
         "documents": len(documents),
