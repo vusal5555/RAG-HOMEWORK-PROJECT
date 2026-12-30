@@ -37,12 +37,15 @@ async def run_evals():
             custom_judge,
             evaluate_faithfulness,
         ],
-        experiment_prefix="helix-rag-evaluation-v2",
+        experiment_prefix="helix-rag-evaluation-v6",
         max_concurrency=1,
         metadata={
             "model": "gpt-6-luna",
             "retrieval_strategy": "reranking",
+            "reranker_model": "pinecone-rerank-v0",
             "namespace": PINECONE_NAMESPACE,
+            "prompt_version": "v2",
+            "top_n": 8,
         },
     )
 

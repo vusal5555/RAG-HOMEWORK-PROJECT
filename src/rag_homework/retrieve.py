@@ -11,6 +11,9 @@ pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
 
 tracer = trace.get_tracer("helix-rag")
 
+BGE_RERANKER_MODEL = "bge-reranker-v2-m3"
+PINECONE_RERANKER_MODEL = "pinecone-rerank-v0"
+
 
 @traceable(name="Vector Search", run_type="retriever")
 def retrieve(query: str, k: int = 5):
@@ -31,7 +34,7 @@ def rerank(query: str, documents: list, top_n: int = 5):
         page_contents = [doc.page_content for doc in documents]
 
         response = pc.inference.rerank(
-            model="bge-reranker-v2-m3",
+            model=PINECONE_RERANKER_MODEL,
             query=query,
             documents=page_contents,
             top_n=top_n,
@@ -43,7 +46,7 @@ def rerank(query: str, documents: list, top_n: int = 5):
         span.set_attribute("query", query)
 
         span.set_attribute("top_n", top_n)
-        span.set_attribute("model", "bge-reranker-v2-m3")
+        span.set_attribute("model", PINECONE_RERANKER_MODEL)
         span.set_attribute("input_count", len(documents))
         span.set_attribute("output_count", len(reranked_documents))
         span.set_attribute(
@@ -57,7 +60,7 @@ def rerank(query: str, documents: list, top_n: int = 5):
 @traceable(name="Retrieval with Reranking", run_type="chain")
 def retrive_with_reranking(query: str) -> list:
     documents = retrieve(query, k=15)
-    return rerank(query, documents, top_n=5)
+    return rerank(query, documents, top_n=8)
 
 
 if __name__ == "__main__":

@@ -61,8 +61,8 @@ def evaluate_retrieval(queries: list[dict], retrieval_fn):
                 "difficulty": difficulty,
                 "expected_sources": expected_sources,
                 "retrieved_sources": retrieved_sources,
-                "recall": recall_at_k(expected_sources, retrieved_sources),
-                "hit": hit_at_k(expected_sources, retrieved_sources),
+                "recall": recall_at_k(expected_sources, retrieved_sources, k=8),
+                "hit": hit_at_k(expected_sources, retrieved_sources, k=8),
                 "latency_ms": latency_ms,
             }
         )
@@ -107,6 +107,6 @@ if __name__ == "__main__":
     queries = load_test_set()
     results = evaluate_retrieval(queries, retrive_with_reranking)
 
-    save_as_json(results, "ops/evaluations/results/baseline.json")
+    save_as_json(results, "ops/evaluations/results/reranking_top8.json")
 
     print(summarize_results(results))
