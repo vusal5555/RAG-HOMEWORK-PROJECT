@@ -1,5 +1,5 @@
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from rag_homework.ingest import chunk_documents, ingest, load_documents
 
@@ -27,11 +27,25 @@ def test_ingestion():
     with (
         patch("rag_homework.ingest.create_index") as mock_create_index,
         patch("rag_homework.ingest.OpenAIEmbeddings") as mock_embeddings,
-        patch("rag_homework.ingest.PineconeVectorStore") as mock_vector_store,
+        patch("rag_homework.ingest.save_validation_result"),
     ):
-        ingest(corpus_path)
+        mock_embeddings.return_value.embed_documents.side_effect = lambda texts: [
+            [0.0] * 1536 for _ in texts
+        ]
+
+        mock_index = mock_create_index.return_value
+
+        mock_index.upsert.side_effect = lambda **kwargs: MagicMock(
+            upserted_count=len(kwargs["vectors"])
+        )
+
+        result = ingest(corpus_path)
 
         mock_create_index.assert_called_once()
+
         mock_embeddings.assert_called_once()
-        mock_vector_store.assert_called_once()
-        mock_vector_store.return_value.add_documents.assert_called_once()
+        mock_embeddings.return_value.embed_documents.assert_called_once()
+        mock_index.upsert.assert_called_once()
+
+        assert result["indexed_chunks"] == result["chunks"]
+        assert result["indexed_chunks"] > 0

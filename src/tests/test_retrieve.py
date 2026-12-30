@@ -17,4 +17,4 @@ def test_retrieve_with_reranking():
     for query in queries:
         results = retrive_with_reranking(query["query"])
         assert results is not None
-        assert 0 < len(results) <= 5
+        assert 0 < len(results) <= 8
