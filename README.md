@@ -14,10 +14,10 @@ a customer fixes their endpoint.
 [Monitoring plan](ops/monitoring/monitoring_spec.md)
 
 - [Public LangSmith dataset and experiments][public]
-  — Select `helix-rag-evaluation-v6-64cfa9aa` to review the 50 questions,
-  answers and scores.
+  — Compare `helix-rag-evaluation-v6-64cfa9aa` with
+  `helix-rag-evaluation-v7-a3ce258d` on the same 50 questions.
 - Workspace links (access required) — [Tracing project][traces] ·
-  [Dataset][data] · [V6 results][v6]
+  [Dataset][data] · [V6][v6] · [V7][v7]
 - Loom walkthrough — Recording link pending.
 
 ## What changed since Module 1
@@ -51,7 +51,7 @@ received only the question. The evaluators could use the reference
 answer, expected sources and scoring notes.
 
 - **V4** used prompt v2 and five passages. It passed 39/50 support
-  checks and had the highest faithfulness score, 0.9703.
+  checks and scored 0.9703 for faithfulness.
 - **V5** used stricter instructions with the same five passages.
   It passed 40/50, but faithfulness fell to 0.9586.
 - **V6** used prompt v2 and eight passages. It passed 41/50.
@@ -63,17 +63,41 @@ expected sources on average (92% versus 88.33%). It passed two more
 support checks but used 35% more tokens. Mean response time rose
 from 3.66 to 3.70 seconds. Each configuration ran once.
 
+### Did the same questions fail again?
+
+V7 repeated V6 with prompt v2 and eight passages. The retrieved text
+matched in the same order for all 50 questions. Faithfulness rose
+from 0.9615 to 0.9714 and answer relevancy from 0.7511 to 0.7671.
+Two runs cannot establish a lasting improvement.
+
+**Both runs passed 41/50, but two verdicts changed.**
+
+- Eight failed twice — Q029, Q035, Q037, Q039, Q040, Q045, Q046,
+  Q050. These need review for both answer quality and grading.
+- Q043 went from pass to fail. Both answers covered Enterprise and
+  exports. The V7 judge also required a custom retention contract.
+  Clarify whether the scoring notes require that detail.
+- Q049 went from fail to pass. V7 explained that missed webhooks
+  need a replay and are not sent again automatically.
+
+### How close did we get to the faithfulness target?
+
+V7 scored 0.9714, about 0.0216 short of the estimated 0.993 target.
+Forty answers scored 1.0. Even a fully supported answer can leave out
+a required detail, as Q039 and Q040 did. The [readiness report][gap]
+explains which answers to review first and why the rollout is on hold.
+
 ### How we scored answers
 
 - **RAGAS faithfulness** checks whether the passages support the
   answer's claims. The target was a gain of 0.05 over the Module 1
-  baseline of about 0.943. V6 gained about 0.0185. Verify the exact
+  baseline of about 0.943. V7 gained about 0.0284. Verify the exact
   baseline and use matching judges before approving release.
 - **RAGAS answer relevancy** checks whether the reply addresses
   the question. A relevant reply can still leave out a key fact.
 - **Custom CSM judge** checks facts, completeness, next steps,
   policy limits and unsupported promises. Every applicable check
-  must pass. V6 cleared the 75% requirement with 82%.
+  must pass. Both runs cleared the 75% requirement with 82%.
 
 I reviewed six examples against the reference answers, notes and
 passages. Q032 missed a mobile limitation. Q037 paired an outbound
@@ -95,8 +119,13 @@ to inspect the passages before changing the prompt.
 - **Q044 — Retrieval.** [Vector search](ops/phoenix/q044-vector-search.png)
   ranked the authentication runbook fifth.
   [BGE reranking](ops/phoenix/q044-reranking.png) dropped it.
+  The later Phoenix trace ranked it third. Q044 passed in V6 and V7.
 - **Q039 — Generation.** The model received the 80%, 100% and 125%
   billing alert thresholds but left them out of the answer.
+
+Q039 and Q040 both scored 1.0 for faithfulness in V6 and V7, yet
+failed both support reviews. The claims had support, but the replies
+left out facts customers needed.
 
 After BGE ran out of quota, I switched rerankers and tested a larger
 selection. V4 and V6 both used the new reranker, so their comparison
@@ -247,3 +276,5 @@ search alongside vector search and simulate a quota failure.
 [traces]: https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/a/helix-rag-checkpoint-3/projects/p/f063ca6f-52e3-435e-b803-d9ee285da182
 [data]: https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/a/-/datasets/fabddbfe-b91e-4381-ac5a-5504eaf3f437
 [public]: https://aws.smith.langchain.com/public/32a780f6-4963-48f8-b7a0-676c69c00c6e/d
+[v7]: https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/datasets/fabddbfe-b91e-4381-ac5a-5504eaf3f437/compare?selectedSessions=6803980c-b73d-469e-b2e6-ef19eb924edc
+[gap]: reports/production_readiness.md#which-answers-should-we-review-first

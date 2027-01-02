@@ -37,7 +37,7 @@ async def run_evals():
             custom_judge,
             evaluate_faithfulness,
         ],
-        experiment_prefix="helix-rag-evaluation-v6",
+        experiment_prefix="helix-rag-evaluation-v7",
         max_concurrency=1,
         metadata={
             "model": "gpt-6-luna",

@@ -26,7 +26,7 @@ sample_test_Set = [test_set for test_set in test_sets if test_set["id"] in sampl
 
 
 tracer_provider = register(
-    project_name="helix-rag-checkpoint-3",
+    project_name="helix-rag-checkpoint-3-v6",
     endpoint="http://localhost:6006/v1/traces",
     protocol="http/protobuf",
     auto_instrument=True,
