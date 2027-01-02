@@ -79,14 +79,14 @@ For a different retrieval depth, record recall at that depth separately and reca
 | Signal and source | Warning | Critical | Reason and first action |
 |---|---|---|---|
 | End-to-end p95 · successful root runs | Above 8 s | Above 12 s | V6 p95 was 6.68 s. Compare search, reranking and generation spans before choosing a rollback. |
-| Retrieval p95 · per-request sum of search and reranking spans | Above 2 s | Above 3 s | Earlier Phoenix p95 was 1.60 s. Compare embedding and Pinecone timing, retries and rate limits. |
+| Retrieval p95 · per-request sum of search and reranking spans | Above 2 s | Above 3 s | The ten-question Phoenix sample had a retrieval p95 of 3.16 s, driven by Q001. This single observation exceeds the proposed critical threshold but does not meet the sustained traffic requirement. Compare embedding and Pinecone timing, retries and rate limits. |
 | Generation p95 · ChatOpenAI span | Above 5 s | Above 8 s | Earlier Phoenix p95 was 3.78 s. Compare input tokens and model latency. Test a smaller context on fixed examples. |
 | Request error rate · terminal failures or timeouts divided by all requests, counted once after retries | Above 2% | Above 5% or three consecutive failures at any volume | V6 had zero terminal failures. Separate provider errors from application errors. Route affected requests to manual support. |
 | Empty retrieval · zero returned chunks divided by completed searches | Above 2% | Above 5% or three consecutive empty searches | V6 returned eight chunks per query. Check index, namespace, filters and latest ingestion. Suppress unsupported generation when context is empty. |
 | Trace coverage · completed requests with a linked root trace divided by application completions, allowing 5 min for export | Below 95% | Below 80% | Missing traces can hide failures. Check exporter connectivity and compare application IDs with received spans. |
 | Ingestion · Great Expectations reports and post-write reconciliation on each batch | Missing report or unexpected change above 10% in chunk count for an unchanged corpus | Any failed check, empty batch, missing report at promotion, or unresolved mismatch between expected and indexed IDs | Stop promotion. Inspect OCR, required metadata, duplicate IDs, detected PII and 1,536-dimensional vectors. Keep the last verified namespace active. |
 
-Phoenix timings came from 10 earlier traces covering nine distinct questions with the BGE reranker. With 10 observations, nearest-rank p95 equals the maximum. Treat stage thresholds as provisional until measured on the V6 configuration. The ingestion suite checks 11 chunk rules and two embedding rules. Matching record counts alone cannot detect stale IDs or guarantee PII removal.
+Phoenix timings came from 10 earlier traces covering ten distinct questions with the BGE reranker. With 10 observations, nearest-rank p95 equals the maximum. Treat stage thresholds as provisional until measured on the V6 configuration. The ingestion suite checks 11 chunk rules and two embedding rules. Matching record counts alone cannot detect stale IDs or guarantee PII removal.
 
 ### Reranker quota incident procedure
 

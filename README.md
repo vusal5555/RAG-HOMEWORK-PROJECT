@@ -1,10 +1,18 @@
-# RAG-HOMEWORK-PROJECT
+# Helix support assistant
 
-## Project Overview
+**Checkpoint 3 · Operations and evaluation · HOLD for rollout to 40 CSMs**
 
-A Retrieval-Augmented Generation (RAG) application that answers Helix support questions from product documentation, operational runbooks, and support tickets. The system loads Markdown, PDF, and HTML documents, including scanned PDFs through OCR. It redacts common PII, validates chunks and embeddings with Great Expectations, and stores vectors in Pinecone. Retrieval uses OpenAI embeddings, Pinecone search, and Pinecone reranking. Generation uses LangChain structured output with sources and confidence. LangSmith and Arize Phoenix provide tracing and evaluation.
+The assistant answers Helix support questions from Markdown documentation, PDF runbooks and HTML tickets. It returns an answer, supporting document paths and a confidence label. The latest candidate passed 41 of 50 customer-support checks. Its faithfulness score of 0.9615 falls short of the approximate 0.993 target.
 
-The original Module 1 evaluation used 50 test questions, RAGAS, and a baseline-versus-reranking comparison. Later work added data-quality gates, retrieval recall and hit metrics, LangSmith experiments, a custom CSM judge, and a monitoring specification.
+[LangSmith V6 experiment](https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/datasets/fabddbfe-b91e-4381-ac5a-5504eaf3f437/compare?selectedSessions=3d3786f9-f5e8-45ef-a466-938560f965f9) · [Phoenix analysis](ops/phoenix/analysis.md) · [Monitoring plan](ops/monitoring/monitoring_spec.md) · [Production decision](reports/production_readiness.md)
+
+- **LangSmith tracing project** — [helix-rag-checkpoint-3](https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/a/helix-rag-checkpoint-3/projects/p/f063ca6f-52e3-435e-b803-d9ee285da182)
+- **LangSmith evaluation dataset** — [helix-rag-v1.0](https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/a/-/datasets/fabddbfe-b91e-4381-ac5a-5504eaf3f437)
+- **Loom walkthrough** — Add the public or unlisted recording URL here before submission.
+
+## What changed since Module 1
+
+I added LangSmith tracing and versioned evaluations to the original RAG pipeline, then used Phoenix traces to locate evidence lost during reranking. I added two Great Expectations suites covering 13 rules, tested both failure paths and compared five versus eight final chunks. The monitoring plan defines alert thresholds and response procedures for a future pilot. Live alerting remains unimplemented.
 
 ## Architecture
 
@@ -32,18 +40,18 @@ flowchart TD
     R --> S[Answer, Sources, Confidence]
 ```
 
-Ingestion, retrieval, reranking, and generation are traced with LangSmith `@traceable` and OpenTelemetry spans for Phoenix.
+LangSmith traces ingestion and question answering. Phoenix captures the instrumented query path, including retrieval, reranking and generation.
 
 ## Ingestion
 
 ### Document Format Handling
 
-| Format      | Loader              | Processing                                 |
-| ----------- | ------------------- | ------------------------------------------ |
-| Markdown    | TextLoader          | Extracts raw text                          |
-| PDF         | PyPDFLoader         | Extracts text page by page                 |
+| Format      | Loader              | Processing                                            |
+| ----------- | ------------------- | ----------------------------------------------------- |
+| Markdown    | TextLoader          | Extracts raw text                                     |
+| PDF         | PyPDFLoader         | Extracts text page by page                            |
 | Scanned PDF | PyMuPDF + Tesseract | Uses OCR at 300 DPI when extracted page text is empty |
-| HTML        | BSHTMLLoader        | Extracts text from HTML documents          |
+| HTML        | BSHTMLLoader        | Extracts text from HTML documents                     |
 
 Each chunk receives a `doc_id` containing its relative path under `corpus/`.
 
@@ -62,30 +70,20 @@ A 1,000-character chunk balances context preservation with retrieval specificity
 
 Each chunk also receives a deterministic ID of the form `{doc_id}:{chunk_index}`. Re-ingesting the same corpus upserts the same IDs.
 
-### Data Quality Gates
+### Data quality contract
 
-Ingestion runs two Great Expectations suites before writing to Pinecone:
+| Great Expectations rule                                    | Failure it catches                                                   |
+| ---------------------------------------------------------- | -------------------------------------------------------------------- |
+| Non-null `doc_id`, `chunk_id`, `source` and `content` (4)  | Missing provenance, identifier or text                               |
+| Unique `chunk_id` (1)                                      | Two chunks competing for the same upsert ID                          |
+| Length 1–1,000 characters (1)                              | Empty chunks or splitter overflow                                    |
+| Median length 600–1,000 characters (1)                     | A batch dominated by unusually short fragments or a changed splitter |
+| No matching email, US phone, SSN or card-like patterns (4) | Residual matches after redaction                                     |
+| Present embedding dimension and exactly 1,536 values (2)   | Missing vectors or incompatible dimensions                           |
 
-**Chunk suite (`helix_data_quality`)** — 11 expectations:
+The reported batch passed [11 chunk checks](ops/data_quality/results/chunk_validation.json) and [2 embedding checks](ops/data_quality/results/embedding_validation.json). Ingestion stops before embedding on a failed chunk suite and before upsert on a failed embedding suite. The standalone runner writes each completed suite's report and exits nonzero on failure. In CI, use that exit code to block promotion and retain the reports. A skipped suite may leave an older report on disk. Check timestamps before treating both as current.
 
-- `doc_id`, `chunk_id`, `content`, and `source` are present
-- `chunk_id` values are unique
-- chunk length is between 1 and 1,000 characters
-- median chunk length is between 600 and 1,000
-- content does not match the four PII regexes
-
-**Embedding suite (`helix_embeddings_quality`)** — 2 expectations:
-
-- embedding dimension is present
-- every embedding has dimension 1,536
-
-Results are written to `ops/data_quality/results/chunk_validation.json` and `ops/data_quality/results/embedding_validation.json`. A failed suite raises an error and skips the Pinecone upsert.
-
-The latest saved reports show both suites passing.
-
-### Trade-offs
-
-The chunking configuration was selected as a reasonable starting point. PII redaction can also mask public support addresses that appear in the corpus, which can make a grounded answer look incomplete if the original address was expected.
+Regex checks can miss sensitive data or remove useful public contact details. Q035 lost its required support address. Stable chunk IDs also leave obsolete positions behind when documents shrink. See the [risk controls](reports/production_readiness.md).
 
 ## Retrieval Strategy
 
@@ -102,30 +100,13 @@ The default pipeline:
 3. Keep the 8 highest-ranked chunks.
 4. Pass those chunks to generation.
 
-`BGE_RERANKER_MODEL` (`bge-reranker-v2-m3`) is still defined in `retrieve.py`. The live rerank call uses `pinecone-rerank-v0`. An earlier BGE run exhausted a monthly rerank quota; that incident is documented in `monitoring_spec.md`.
+`BGE_RERANKER_MODEL` (`bge-reranker-v2-m3`) is still defined in `retrieve.py`. The live rerank call uses `pinecone-rerank-v0`. An earlier BGE run exhausted a monthly rerank quota; that incident is documented in the [monitoring plan](ops/monitoring/monitoring_spec.md).
 
 ### Why Reranking?
 
-Vector similarity is effective at finding semantically related chunks, but it does not always put the most useful chunk first. Reranking scores each candidate against the original question. It improves ranking without a separate keyword index. It cannot recover a relevant chunk that never appeared in the initial 15.
+Vector similarity is effective at finding semantically related chunks, but it does not always put the most useful chunk first. Reranking scores each candidate against the original question. It can promote a relevant passage or discard it. It cannot recover a relevant chunk that never appeared in the initial 15.
 
-### Module 1 Before vs. After
-
-These frozen Module 1 results used the earlier pipeline: BGE reranking and 5 final chunks. They are stored in `reports/module_1/` and `src/evals/results/`.
-
-| Metric            | Baseline | Reranking | Change |
-| ----------------- | -------: | --------: | -----: |
-| Faithfulness      |    0.943 |     0.941 | -0.002 |
-| Answer Relevance  |    0.737 |     0.724 | -0.013 |
-| Context Precision |    0.891 |     0.968 | +0.077 |
-
-Reranking improved context precision by 7.7 percentage points. Faithfulness and answer relevance decreased slightly.
-
-### Trade-offs
-
-- Additional inference cost
-- Increased retrieval latency
-- Dependence on the initial candidate set
-- Provider quota limits on rerank requests
+Reranking adds latency, cost and a dependency on provider capacity. A quota error can prevent the entire request from reaching generation.
 
 ## Generation
 
@@ -146,7 +127,7 @@ The system prompt instructs the model to:
 
 LangChain LCEL combines the prompt template with the structured-output model. Confidence is self-reported by the LLM.
 
-The interactive demo is `demo.py`. It uses reranking by default and prints the structured response plus retrieved contexts.
+The interactive demo is `demo.py`. It uses reranking by default and prints the structured response plus retrieved source IDs.
 
 ## Evaluation Results
 
@@ -166,49 +147,41 @@ The Module 1 harness evaluated 50 questions with ground-truth answers and expect
 
 Both strategies exceeded the Module 1 thresholds. Re-running `src/evals/harness.py` today would use the current pipeline (`pinecone-rerank-v0`, 8 chunks, updated prompt), so the numbers would differ from this frozen table.
 
-### Retrieval Evaluation
+### Retrieval evaluation
 
-`ops/evaluations/retrieval_eval.py` scores expected-source recall and hit rate.
+The [earlier retrieval baseline](ops/evaluations/results/baseline.json) averaged 86.33% source recall, 98% hit rate and 804 ms retrieval latency over 50 questions. This is a separate experiment from V4. For each question, divide the number of distinct expected document paths in the first k chunks by the number of distinct expected paths. Average those ratios across questions. A hit means at least one match. Repeated chunks from one path count once. Finding the right document does not establish that the relevant passage reached the model.
 
-A saved baseline retrieval run over 50 questions is in `ops/evaluations/results/baseline.json`:
+### LangSmith evaluation and judge calibration
 
-| Metric | Value |
-| ------ | ----: |
-| Average recall | 0.863 |
-| Hit rate | 0.980 |
-| Average precision | 0.272 |
-| Average latency | 804 ms |
+Each example in `helix-rag-v1.0` has a question, reference answer, expected sources, scoring notes and metadata. The target receives the question alone. Reference answers and notes are available to evaluation only.
 
-The current script evaluates `retrive_with_reranking` at depth 8 and writes `ops/evaluations/results/reranking_top8.json`.
+- **RAGAS faithfulness** checks whether retrieved passages support generated claims.
+- **RAGAS answer relevancy** checks whether the response addresses the question.
+- **Custom CSM v2** awards one point only when all applicable criteria pass. The judge checks correctness, completeness, actionability, policy compliance and unsupported commitments against the reference, scoring notes and retrieved context.
 
-### LangSmith Evaluation
+I reviewed six cases against the scoring notes and passages. Q032 omitted a documented mobile limitation. Q037 exposed a possible mismatch between an outbound webhook question and an inbound reference. Adding context to the judge changed eight failures to passes and three passes to failures on the same 50 answers. The score moved from 32/50 to 37/50 through grading changes alone. This review identifies calibration issues without establishing independent judge accuracy.
 
-Checkpoint 3 evaluation uses LangSmith dataset `helix-rag-v1.0` and three evaluators:
+### Experiment results
 
-- RAGAS faithfulness
-- RAGAS answer relevancy
-- Custom CSM v2, a binary judge for correctness, completeness, actionability, policy compliance, and reliability
+All three completed runs used 50 questions, `gpt-6-luna`, namespace `checkpoint-3-v2`, 15 initial candidates and `pinecone-rerank-v0`. A separate BGE experiment encountered a monthly quota error and is excluded.
 
-`ops/langsmith/run_evals.py` records model, reranker, namespace, prompt version, and `top_n=8`.
+| Measure               |     V4 |     V5 | [V6](https://aws.smith.langchain.com/o/4731ab6d-b0a9-42db-93c2-f662224cdb49/datasets/fabddbfe-b91e-4381-ac5a-5504eaf3f437/compare?selectedSessions=3d3786f9-f5e8-45ef-a466-938560f965f9) |
+| --------------------- | -----: | -----: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
+| Prompt / final chunks | v2 / 5 | v3 / 5 |                                                                                                                                                                                   v2 / 8 |
+| Faithfulness          | 0.9703 | 0.9586 |                                                                                                                                                                                   0.9615 |
+| Answer relevancy      | 0.7631 | 0.7400 |                                                                                                                                                                                   0.7511 |
+| Custom CSM v2         |  39/50 |  40/50 |                                                                                                                                                                                    41/50 |
+| Mean source recall    | 88.33% | 88.33% |                                                                                                                                                                                   92.00% |
+| Mean latency          | 3.66 s | 3.91 s |                                                                                                                                                                                   3.70 s |
+| Mean recorded tokens  |  1,594 |  1,710 |                                                                                                                                                                                    2,149 |
 
-`monitoring_spec.md` compares two LangSmith runs that both used `gpt-6-luna`, namespace `checkpoint-3-v2`, `pinecone-rerank-v0`, and 15 candidates:
+**Version correction.** V6 used prompt v2. The experiment owner confirmed the exported v3 label was stale. Preserve the export and use the actual prompt when reproducing V6.
 
-| Measure | V4 · 5 chunks | V6 · 8 chunks |
-| ------- | ------------: | ------------: |
-| Mean RAGAS faithfulness | 0.9703 | 0.9615 |
-| Mean RAGAS answer relevancy | 0.7631 | 0.7511 |
-| Custom CSM v2 | 39/50 | 41/50 |
-| Mean expected-source recall | 88.33% | 92.00% |
-| All expected sources recovered | 39/50 | 43/50 |
-| Mean / p95 latency | 3.66 / 5.91 s | 3.70 / 6.68 s |
-| Mean recorded tokens per run | 1,594 | 2,149 |
-| Mean recorded cost per run, USD | 0.000287 | 0.000363 |
-
-Eight chunks improved source coverage and CSM pass rate in that comparison. Faithfulness declined and token use rose. These are single-run measurements. The monitoring spec currently holds a 40-CSM rollout because V6 faithfulness is below the approximate release target derived from the Module 1 baseline.
+V4 and V6 shared the same first five passages on every question. Expanding to eight recovered missing sources for Q012, Q017, Q036 and Q049. The CSM pass rate rose four percentage points, while faithfulness fell 0.0088 and average token use rose 34.8%. These are single runs. Q049 recovered a source but still omitted the no-backfill rule.
 
 ### Automated Testing
 
-The suite covers:
+All nine tests passed in the latest local run. The suite covers the following behaviors.
 
 - Document loading
 - Document chunking
@@ -220,47 +193,33 @@ The suite covers:
 - Chunk-validation failure stops ingestion before embedding
 - Embedding-validation failure stops ingestion before index upsert
 
-### Representative Failure Cases
+## Phoenix findings
 
-#### Failure Case 1 — Missing Relevant Context (Q020)
+The [trace analysis](ops/phoenix/analysis.md) covers ten distinct questions, including Q001. In Q044, [vector search](ops/phoenix/q044-vector-search.png) ranked the authentication degradation runbook fifth. [BGE reranking](ops/phoenix/q044-reranking.png) removed it and kept five chunks from two other documents. Q039 showed a separate failure. The prompt contained the billing alert thresholds but the answer omitted them.
 
-**Question:** What's the support response SLA on Pro?
+After switching rerankers because of quota exhaustion, I tested a larger final context. V4 versus V6 measures that change on the new reranker. It does not isolate the effect of switching providers or models.
 
-**Expected answer:** 8 hours.
+## Monitoring priorities
 
-**Generated answer (baseline):** The provided context doesn’t specify a support response SLA for Pro. It only states that Enterprise customers without custom terms have a 1-hour response SLA.
+These are proposed warnings. The [monitoring specification](ops/monitoring/monitoring_spec.md) defines critical limits, windows, escalation and recovery.
 
-**Analysis:** Baseline retrieval missed `product-docs/billing/plans.md`. The model stayed faithful to the retrieved context and could not answer correctly.
+| Signal                              | Warning                                            | Rationale                                                                     |
+| ----------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Mean faithfulness                   | Below 0.95 on a complete evaluation                | Detect deterioration from 0.9615. Release approval uses a stricter threshold. |
+| CSM pass rate                       | 39 or fewer passes in 50                           | Two lost passes leave little margin above the required 38.                    |
+| End-to-end p95                      | Above 8 s for 10 minutes with at least 20 requests | V6 p95 was 6.68 s. Look for sustained slowdowns.                              |
+| Model quota                         | 80% used or insufficient reserve before a run      | A previous BGE evaluation exhausted the monthly allowance.                    |
+| Recorded cost per successful answer | Above USD 0.00045 over 50 completed requests       | V6 averaged USD 0.000363. Watch for longer prompts and retry costs.           |
 
-**Improvement:** The Module 1 reranking pipeline retrieved the correct document first. Context precision increased from 0.000 to 1.000, and answer relevance increased from 0.000 to 0.897.
+## Production decision
 
-#### Failure Case 2 — Incomplete Answer Generation (Q035)
+**HOLD.** Three findings would change the decision.
 
-**Question:** What do I do if I'm locked out by IP allowlist?
+1. A reproducible 50-question evaluation meets both the CSM and faithfulness requirements with comparable judge settings.
+2. Human review confirms fixes for critical omissions and the public contact redaction issue without exposing customer data.
+3. A supervised pilot and failure drills demonstrate acceptable latency, quota handling, monitoring and rollback.
 
-**Expected answer:** Contact support from an Owner or Admin email address to disable enforcement after identity verification. Prevent future lockouts by including an emergency CIDR and using VPN ranges.
-
-**Generated answer:** Contact support@helix.io from the email address of any workspace Owner or Admin. Helix can disable enforcement after identity verification.
-
-**Analysis:** Retrieval found the recovery instructions. The generated answer omitted the prevention steps. Faithfulness and context precision were 1.000; answer relevance was 0.216.
-
-The later PII redaction step can also replace the public support address with `[EMAIL]`. That case is noted in `monitoring_spec.md`.
-
-#### Failure Case 3 — Insufficient Retrieval Diversity (Q044)
-
-**Question:** We're getting paged at 3am because production is failing on 401s but the API key wasn't rotated. What's the standard runbook?
-
-**Expected answer:** Investigate API key deletion, permission changes, and possible authentication service degradation.
-
-**Generated answer:** Check the workspace audit log to see whether the key was deleted. Deleted keys cannot be restored; generate a new key and deploy it to production. To reduce the chance of recurrence, use scoped keys and restrict key-deletion permissions to Admins/Owners.
-
-**Analysis:** Retrieved chunks were concentrated in one support ticket and a rate-limit runbook. The authentication-degradation runbook was missing from the final context. Context precision was 1.000; answer relevance was 0.218.
-
-## Observability and Monitoring
-
-- **LangSmith:** ingestion and RAG functions are `@traceable`. Tracing is enabled with `LANGSMITH_TRACING=true`.
-- **Phoenix:** `ops/phoenix/instrument.py` registers OpenTelemetry export to `http://localhost:6006/v1/traces` and runs a sample of evaluation questions. Retrieval and reranking create spans named `Vector Search` and `Reranking`.
-- **Monitoring spec:** `monitoring_spec.md` proposes quality, reliability, quota, and cost alerts. No live alerts are deployed.
+See the [readiness report](reports/production_readiness.md) for the evidence and proposed acceptance tests.
 
 ## How to Run
 
@@ -274,57 +233,54 @@ The later PII redaction step can also replace the public support address with `[
 - LangSmith API key for tracing and Checkpoint 3 evals
 - Phoenix running locally on port 6006 if you want traces from `ops/phoenix/instrument.py`
 
-### 1. Clone the repository
+### 1. Install dependencies
+
+From the repository root on macOS, install Tesseract if needed. Use the committed lockfile.
 
 ```bash
-git clone REPOSITORY_URL rag-homework && cd rag-homework
+brew install tesseract
+uv sync --locked
+cp -n .env.example .env
 ```
 
-### 2. Install dependencies
+### 2. Configure the environment
 
-```bash
-brew install tesseract && uv sync
-```
+Set `OPENAI_API_KEY`, `PINECONE_API_KEY` and `LANGSMITH_API_KEY` in your local `.env`. Keep secrets out of Git. Use the following settings for the checkpoint environment.
 
-Create a `.env` file in the project root:
-
-```env
-OPENAI_API_KEY=your_openai_api_key
-PINECONE_API_KEY=your_pinecone_api_key
+```dotenv
 PINECONE_NAMESPACE=checkpoint-3-v2
-
-LANGSMITH_API_KEY=your_langsmith_api_key
 LANGSMITH_TRACING=true
 LANGSMITH_PROJECT=helix-rag-checkpoint-3
 LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com
+PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
 ```
 
-Use `PYTHONPATH=src:.` for every command below so both `src/` packages and top-level `ops/` imports resolve.
+The commands below use the repository root and `src` for imports. Live queries, embedding validation, ingestion, integration tests and evaluations can consume provider credits. Check reranker capacity before running the full suite.
 
 ### 3. Ingest documents
 
-Loads `corpus/`, validates chunks and embeddings, and upserts into Pinecone index `rag-homework` in `PINECONE_NAMESPACE`.
+Loads `corpus/`, validates chunks and embeddings, and upserts into Pinecone index `rag-homework` in the namespace selected by the upsert call. Verify that both ingestion and retrieval point to `checkpoint-3-v2` before writing.
 
 ```bash
-PYTHONPATH=src:. uv run python src/rag_homework/ingest.py
+PYTHONPATH=src:. uv run --env-file .env python -m rag_homework.ingest
 ```
 
 Optional standalone validation without upserting:
 
 ```bash
-PYTHONPATH=src:. uv run python ops/data_quality/run_validations.py
+PYTHONPATH=src:. uv run --env-file .env python -m ops.data_quality.run_validations
 ```
 
 ### 4. Run a sample query
 
 ```bash
-PYTHONPATH=src:. uv run python -c 'from rag_homework.pipeline import main; print(main("How much does the Pro plan cost?")["response"])'
+PYTHONPATH=src:. uv run --env-file .env python -c 'from rag_homework.pipeline import main; print(main("How much does the Pro plan cost?")["response"])'
 ```
 
 Interactive demo:
 
 ```bash
-PYTHONPATH=src:. uv run python demo.py
+PYTHONPATH=src:. uv run --env-file .env python demo.py
 ```
 
 Type `exit` to quit.
@@ -334,7 +290,7 @@ Type `exit` to quit.
 Reads `src/evals/test_set.json` and writes reports under `src/evals/results/`.
 
 ```bash
-mkdir -p src/evals/results && PYTHONPATH=src:. uv run python src/evals/harness.py
+mkdir -p src/evals/results && PYTHONPATH=src:. uv run --env-file .env python -m evals.harness
 ```
 
 Frozen Module 1 reports are also stored in `reports/module_1/`.
@@ -342,7 +298,7 @@ Frozen Module 1 reports are also stored in `reports/module_1/`.
 ### 6. Run retrieval evaluation
 
 ```bash
-PYTHONPATH=src:. uv run python ops/evaluations/retrieval_eval.py
+PYTHONPATH=src:. uv run --env-file .env python -m ops.evaluations.retrieval_eval
 ```
 
 ### 7. Run LangSmith evaluations
@@ -350,44 +306,38 @@ PYTHONPATH=src:. uv run python ops/evaluations/retrieval_eval.py
 Create or update the dataset, then run the experiment:
 
 ```bash
-PYTHONPATH=src:. uv run python ops/langsmith/setup.py
-PYTHONPATH=src:. uv run python ops/langsmith/run_evals.py
+PYTHONPATH=src:. uv run --env-file .env python -m ops.langsmith.setup
+PYTHONPATH=src:. uv run --env-file .env python -m ops.langsmith.run_evals
 ```
 
 ### 8. Capture Phoenix traces
 
-Start Phoenix on port 6006, then:
+In one terminal, start the local server and leave it running.
 
 ```bash
-PYTHONPATH=src:. uv run python ops/phoenix/instrument.py
+uv run phoenix serve
+```
+
+In a second terminal, run the sample and open [Phoenix](http://localhost:6006). Verify ten distinct question IDs and inspect the search, reranking and generation spans. The server and instrumented process start separately in this setup.
+
+```bash
+PYTHONPATH=src:. uv run --env-file .env python -m ops.phoenix.instrument
 ```
 
 ### 9. Run tests
 
 ```bash
-PYTHONPATH=src:. uv run pytest src/tests tests
+PYTHONPATH=src:. uv run --env-file .env python -m pytest tests/ -v
 ```
 
-Run every command from the project root.
+The integration tests use live provider APIs and can consume credits. The evaluation smoke test can overwrite `src/evals/results/baseline.json`. Keep the frozen Module 1 results in `reports/module_1/`.
 
-## What I Would Do With Another Week
+To check which tests pytest finds without running them, use the following command. Module imports may still contact Pinecone.
 
-### 1. Re-score the current pipeline on the frozen Module 1 harness
+```bash
+PYTHONPATH=src:. uv run --env-file .env python -m pytest tests/ --collect-only -q
+```
 
-The saved RAGAS table reflects the earlier BGE / 5-chunk configuration. A fresh run of the current 8-chunk `pinecone-rerank-v0` pipeline would make Module 1 and Checkpoint 3 numbers comparable.
+## What I would do with another week
 
-### 2. Close the faithfulness gap before a wider rollout
-
-V6 improved CSM pass rate and source recall, and faithfulness remained below the monitoring-spec release target. I would inspect the lowest-scoring answers, then adjust context size or prompt wording and repeat the 50-question run.
-
-### 3. Add hybrid search
-
-`rank-bm25` is already a project dependency and is unused. Combining BM25 with vector search could help exact identifiers, error codes, and product names.
-
-### 4. Improve retrieval diversity
-
-Q044 still needs information from more than one document family. Multi-query retrieval or a diversity constraint on the final context would target that failure mode.
-
-### 5. Harden evaluation and operations
-
-Repeat LangSmith runs to measure judge variance, record prompt hashes with experiment metadata, add retry handling around provider quota errors, and implement the monitoring-spec alerts after the proposed thresholds are approved.
+First, rescore the frozen baseline and candidate under identical judge settings. Then test retrieval diversity or hybrid keyword search on missed sources, keeping the same prompt and candidate budget. Finally, repeat the evaluation to estimate variance, record prompt hashes and exercise quota exhaustion and rollback before a supervised pilot.
