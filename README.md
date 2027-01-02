@@ -1,10 +1,10 @@
 # RAG-HOMEWORK-PROJECT
 
-#Project Overview
+## Project Overview
 
-A Retrieval-Augmented Generation (RAG) application that answers questions using a knowledge base of product documentation, operational runbooks, and support tickets. The system supports Markdown, PDF, and HTML documents, including scanned PDFs through OCR. It uses OpenAI embeddings, Pinecone for vector storage and retrieval, and LangChain for structured answer generation with sources and confidence levels. A reranking model improves the relevance ranking of retrieved chunks before generation. The application was evaluated against 50 test questions using RAGAS and validated through seven passing pytest tests.
+A Retrieval-Augmented Generation (RAG) application that answers Helix support questions from product documentation, operational runbooks, and support tickets. The system loads Markdown, PDF, and HTML documents, including scanned PDFs through OCR. It redacts common PII, validates chunks and embeddings with Great Expectations, and stores vectors in Pinecone. Retrieval uses OpenAI embeddings, Pinecone search, and Pinecone reranking. Generation uses LangChain structured output with sources and confidence. LangSmith and Arize Phoenix provide tracing and evaluation.
 
-#Architecture diagram
+The original Module 1 evaluation used 50 test questions, RAGAS, and a baseline-versus-reranking comparison. Later work added data-quality gates, retrieval recall and hit metrics, LangSmith experiments, a custom CSM judge, and a monitoring specification.
 
 ## Architecture
 
@@ -12,32 +12,29 @@ A Retrieval-Augmented Generation (RAG) application that answers questions using 
 flowchart TD
     A[PDF, Markdown, HTML] --> B[Document Loaders]
     B --> C[OCR if scanned PDF]
-    C --> D[Text Chunking]
-    D --> E[OpenAI Embeddings]
-    E --> F[(Pinecone Vector Store)]
+    C --> D[PII Redaction]
+    D --> E[Text Chunking]
+    E --> F[Deterministic Chunk IDs]
+    F --> G[Great Expectations: chunks]
+    G --> H[OpenAI Embeddings]
+    H --> I[Great Expectations: embeddings]
+    I --> J[(Pinecone Vector Store)]
 
-    G[User Query] --> H[Query Embedding]
-    H --> I[Vector Search]
-    F --> I
-    I --> J[Top 15 Chunks]
-    J --> K[BGE Reranker]
-    K --> L[Top 5 Chunks]
-    L --> M[LLM Generation]
-    G --> M
-    M --> N[Structured Response]
-    N --> O[Answer, Sources, Confidence]
+    K[User Query] --> L[Query Embedding]
+    L --> M[Vector Search]
+    J --> M
+    M --> N[Top 15 Chunks]
+    N --> O[Pinecone Reranker]
+    O --> P[Top 8 Chunks]
+    P --> Q[LLM Generation]
+    K --> Q
+    Q --> R[Structured Response]
+    R --> S[Answer, Sources, Confidence]
 ```
 
-## Chunking Strategy
+Ingestion, retrieval, reranking, and generation are traced with LangSmith `@traceable` and OpenTelemetry spans for Phoenix.
 
-The application uses LangChain's `RecursiveCharacterTextSplitter` with the following configuration:
-
-- **Chunk size:** 1,000 characters
-- **Chunk overlap:** 200 characters
-
-A chunk size of 1,000 characters balances context preservation with retrieval specificity. Smaller chunks may lose important context, while larger chunks may introduce irrelevant information.
-
-The 200-character overlap helps preserve information across chunk boundaries, reducing the risk of separating related sentences or instructions.
+## Ingestion
 
 ### Document Format Handling
 
@@ -45,43 +42,75 @@ The 200-character overlap helps preserve information across chunk boundaries, re
 | ----------- | ------------------- | ------------------------------------------ |
 | Markdown    | TextLoader          | Extracts raw text                          |
 | PDF         | PyPDFLoader         | Extracts text page by page                 |
-| Scanned PDF | PyMuPDF + Tesseract | Uses OCR when extracted page text is empty |
+| Scanned PDF | PyMuPDF + Tesseract | Uses OCR at 300 DPI when extracted page text is empty |
 | HTML        | BSHTMLLoader        | Extracts text from HTML documents          |
 
-All documents are processed into a consistent format before chunking. Each chunk receives a `doc_id` containing its relative file path, allowing the system to identify and cite source documents.
+Each chunk receives a `doc_id` containing its relative path under `corpus/`.
+
+### PII Redaction
+
+After loading, the pipeline replaces emails, SSNs, credit-card-like numbers, and US phone numbers with `[EMAIL]`, `[SSN]`, `[CREDIT_CARD]`, and `[US_PHONE]`. Great Expectations later fails ingestion if any of those patterns remain in chunk text.
+
+### Chunking Strategy
+
+The application uses LangChain's `RecursiveCharacterTextSplitter`:
+
+- **Chunk size:** 1,000 characters
+- **Chunk overlap:** 200 characters
+
+A 1,000-character chunk balances context preservation with retrieval specificity. The 200-character overlap helps keep related sentences together across chunk boundaries.
+
+Each chunk also receives a deterministic ID of the form `{doc_id}:{chunk_index}`. Re-ingesting the same corpus upserts the same IDs.
+
+### Data Quality Gates
+
+Ingestion runs two Great Expectations suites before writing to Pinecone:
+
+**Chunk suite (`helix_data_quality`)** — 11 expectations:
+
+- `doc_id`, `chunk_id`, `content`, and `source` are present
+- `chunk_id` values are unique
+- chunk length is between 1 and 1,000 characters
+- median chunk length is between 600 and 1,000
+- content does not match the four PII regexes
+
+**Embedding suite (`helix_embeddings_quality`)** — 2 expectations:
+
+- embedding dimension is present
+- every embedding has dimension 1,536
+
+Results are written to `ops/data_quality/results/chunk_validation.json` and `ops/data_quality/results/embedding_validation.json`. A failed suite raises an error and skips the Pinecone upsert.
+
+The latest saved reports show both suites passing.
 
 ### Trade-offs
 
-The chunking configuration was selected as a reasonable starting point rather than through systematic experimentation. Future evaluations could compare different chunk sizes and overlaps to determine which configuration provides the best retrieval performance.
+The chunking configuration was selected as a reasonable starting point. PII redaction can also mask public support addresses that appear in the corpus, which can make a grounded answer look incomplete if the original address was expected.
 
 ## Retrieval Strategy
 
 ### Baseline Retrieval
 
-The baseline approach uses semantic vector search with OpenAI's `text-embedding-3-small` embedding model and Pinecone's cosine similarity search.
-
-For each user query, the system retrieves the top 5 most similar chunks and passes them to the generation model.
+Baseline retrieval uses OpenAI `text-embedding-3-small` and Pinecone cosine similarity. For each query, the system retrieves the top 5 chunks from the configured Pinecone namespace and passes them to generation.
 
 ### Retrieval with Reranking
 
-To improve retrieval quality, I implemented reranking using Pinecone's `bge-reranker-v2-m3` model.
+The default pipeline:
 
-The improved retrieval pipeline works as follows:
+1. Retrieve the top 15 candidate chunks with vector search.
+2. Rerank those candidates against the original query with Pinecone `pinecone-rerank-v0`.
+3. Keep the 8 highest-ranked chunks.
+4. Pass those chunks to generation.
 
-1. Retrieve the top 15 candidate chunks using vector search.
-2. Score each candidate against the original user query using the reranking model.
-3. Select the 5 highest-ranked chunks.
-4. Pass the selected chunks to the generation model.
+`BGE_RERANKER_MODEL` (`bge-reranker-v2-m3`) is still defined in `retrieve.py`. The live rerank call uses `pinecone-rerank-v0`. An earlier BGE run exhausted a monthly rerank quota; that incident is documented in `monitoring_spec.md`.
 
 ### Why Reranking?
 
-Vector similarity search is effective at identifying semantically similar documents, but it does not always rank the most relevant chunks first.
+Vector similarity is effective at finding semantically related chunks, but it does not always put the most useful chunk first. Reranking scores each candidate against the original question. It improves ranking without a separate keyword index. It cannot recover a relevant chunk that never appeared in the initial 15.
 
-Reranking provides a more detailed relevance assessment of each candidate chunk against the original question. I chose this approach because it improves relevance ranking without requiring an additional keyword index or query rewriting mechanism.
+### Module 1 Before vs. After
 
-### Before vs. After
-
-Both strategies were evaluated using the same 50-question dataset.
+These frozen Module 1 results used the earlier pipeline: BGE reranking and 5 final chunks. They are stored in `reports/module_1/` and `src/evals/results/`.
 
 | Metric            | Baseline | Reranking | Change |
 | ----------------- | -------: | --------: | -----: |
@@ -89,71 +118,45 @@ Both strategies were evaluated using the same 50-question dataset.
 | Answer Relevance  |    0.737 |     0.724 | -0.013 |
 | Context Precision |    0.891 |     0.968 | +0.077 |
 
-Reranking improved context precision by 7.7 percentage points, indicating that relevant chunks were ranked more effectively.
-
-However, faithfulness and answer relevance decreased slightly. This demonstrates that improving retrieval ranking does not necessarily improve every generation metric.
+Reranking improved context precision by 7.7 percentage points. Faithfulness and answer relevance decreased slightly.
 
 ### Trade-offs
 
-- Additional inference cost.
-- Increased retrieval latency.
-- Dependence on the initial candidate set: reranking cannot recover relevant chunks that were not initially retrieved.
+- Additional inference cost
+- Increased retrieval latency
+- Dependence on the initial candidate set
+- Provider quota limits on rerank requests
 
-Despite these trade-offs, reranking achieved a measurable improvement in context precision while maintaining faithfulness above the required threshold.
+## Generation
 
-### Generation Prompt
+The current generator is `gpt-6-luna` with structured output against this schema:
 
-YSTEM_PROMPT = """
-You are a helpful assistant that can answer questions about the user's message.
-You can use the following context to answer the question:
-{context}
+- `answer`: string
+- `sources`: list of document IDs
+- `confidence`: `low`, `medium`, or `high`
 
-Answer only using the provided context.
+The system prompt instructs the model to:
 
-Sources:
+- answer only from retrieved context
+- combine facts from multiple documents
+- include conditions, limitations, exceptions, and next steps
+- cite only supporting document IDs
+- assign confidence from how completely the context supports the answer
+- acknowledge missing or contradictory evidence
 
-- Return only document IDs that directly support your answer.
-- Never invent source IDs.
+LangChain LCEL combines the prompt template with the structured-output model. Confidence is self-reported by the LLM.
 
-Confidence:
-
-- High: The context directly and completely answers the question.
-- Medium: The context partially answers the question.
-- Low: The context is insufficient or contradictory.
-
-If the context does not contain the answer, acknowledge
-that you have insufficient information.
-"""
-
-USER_MESSAGE = """
-{user_message}
-
-### Prompt Design and Reasoning
-
-The generation prompt is structured around four principles:
-
-- **Grounding:** The model is instructed to answer using the retrieved context to reduce hallucinations.
-- **Source attribution:** Each retrieved chunk includes its document ID, enabling the model to cite supporting documents.
-- **Uncertainty handling:** The model assigns a confidence level based on the availability and completeness of supporting evidence.
-- **Structured output:** A Pydantic schema enforces a consistent response containing `answer`, `sources`, and `confidence`.
-
-The system prompt defines the model's behavior and constraints, while the user prompt provides the question and retrieved context.
-
-LangChain's LCEL combines the prompt template with the structured-output language model.
-
-One limitation is that confidence is self-reported by the LLM rather than independently calibrated. Therefore, a high confidence value does not guarantee factual correctness.
+The interactive demo is `demo.py`. It uses reranking by default and prints the structured response plus retrieved contexts.
 
 ## Evaluation Results
 
-The application was evaluated using a dataset of 50 questions with ground-truth answers and expected source documents. Both baseline retrieval and retrieval with reranking were evaluated using RAGAS.
+### Module 1 RAGAS Evaluation
 
-### Evaluation Metrics
+The Module 1 harness evaluated 50 questions with ground-truth answers and expected sources.
 
-- **Faithfulness:** Measures whether the generated answer is supported by the retrieved context.
-- **Answer Relevance:** Measures how closely the generated answer addresses the original question.
-- **Context Precision:** Measures how effectively relevant chunks are ranked within the retrieved context.
-
-### Results
+- **Faithfulness:** whether the generated answer is supported by retrieved context
+- **Answer Relevance:** how closely the generated answer addresses the question
+- **Context Precision:** how well relevant chunks are ranked in the retrieved context
 
 | Metric            | Baseline | Reranking | Required |
 | ----------------- | -------: | --------: | -------: |
@@ -161,21 +164,61 @@ The application was evaluated using a dataset of 50 questions with ground-truth 
 | Answer Relevance  |    0.737 |     0.724 |      N/A |
 | Context Precision |    0.891 |     0.968 |   ≥ 0.60 |
 
-Both retrieval strategies exceeded the required evaluation thresholds.
+Both strategies exceeded the Module 1 thresholds. Re-running `src/evals/harness.py` today would use the current pipeline (`pinecone-rerank-v0`, 8 chunks, updated prompt), so the numbers would differ from this frozen table.
 
-Reranking improved context precision by 7.7 percentage points, while faithfulness and answer relevance decreased slightly. This suggests that improved retrieval ranking does not necessarily translate into improved generation quality.
+### Retrieval Evaluation
+
+`ops/evaluations/retrieval_eval.py` scores expected-source recall and hit rate.
+
+A saved baseline retrieval run over 50 questions is in `ops/evaluations/results/baseline.json`:
+
+| Metric | Value |
+| ------ | ----: |
+| Average recall | 0.863 |
+| Hit rate | 0.980 |
+| Average precision | 0.272 |
+| Average latency | 804 ms |
+
+The current script evaluates `retrive_with_reranking` at depth 8 and writes `ops/evaluations/results/reranking_top8.json`.
+
+### LangSmith Evaluation
+
+Checkpoint 3 evaluation uses LangSmith dataset `helix-rag-v1.0` and three evaluators:
+
+- RAGAS faithfulness
+- RAGAS answer relevancy
+- Custom CSM v2, a binary judge for correctness, completeness, actionability, policy compliance, and reliability
+
+`ops/langsmith/run_evals.py` records model, reranker, namespace, prompt version, and `top_n=8`.
+
+`monitoring_spec.md` compares two LangSmith runs that both used `gpt-6-luna`, namespace `checkpoint-3-v2`, `pinecone-rerank-v0`, and 15 candidates:
+
+| Measure | V4 · 5 chunks | V6 · 8 chunks |
+| ------- | ------------: | ------------: |
+| Mean RAGAS faithfulness | 0.9703 | 0.9615 |
+| Mean RAGAS answer relevancy | 0.7631 | 0.7511 |
+| Custom CSM v2 | 39/50 | 41/50 |
+| Mean expected-source recall | 88.33% | 92.00% |
+| All expected sources recovered | 39/50 | 43/50 |
+| Mean / p95 latency | 3.66 / 5.91 s | 3.70 / 6.68 s |
+| Mean recorded tokens per run | 1,594 | 2,149 |
+| Mean recorded cost per run, USD | 0.000287 | 0.000363 |
+
+Eight chunks improved source coverage and CSM pass rate in that comparison. Faithfulness declined and token use rose. These are single-run measurements. The monitoring spec currently holds a 40-CSM rollout because V6 faithfulness is below the approximate release target derived from the Module 1 baseline.
 
 ### Automated Testing
 
-All seven pytest tests passed, covering:
+The suite covers:
 
 - Document loading
 - Document chunking
-- Complete ingestion workflow with mocked external services
+- Complete ingestion with mocked embeddings and Pinecone
 - Baseline retrieval across all 50 questions
-- Reranking retrieval across all 50 questions
+- Reranking retrieval across all 50 questions, expecting 1 to 8 chunks
 - Structured answer generation
 - End-to-end evaluation harness execution
+- Chunk-validation failure stops ingestion before embedding
+- Embedding-validation failure stops ingestion before index upsert
 
 ### Representative Failure Cases
 
@@ -187,11 +230,9 @@ All seven pytest tests passed, covering:
 
 **Generated answer (baseline):** The provided context doesn’t specify a support response SLA for Pro. It only states that Enterprise customers without custom terms have a 1-hour response SLA.
 
-**Analysis:** The baseline retrieval strategy failed to retrieve `product-docs/billing/plans.md`, which contains the correct answer. Instead, it retrieved documents discussing other SLA policies.
+**Analysis:** Baseline retrieval missed `product-docs/billing/plans.md`. The model stayed faithful to the retrieved context and could not answer correctly.
 
-The model remained faithful to its retrieved context but could not answer the question correctly.
-
-**Improvement:** The reranking pipeline retrieved the correct document in first position, resulting in the correct answer. Context precision increased from 0.000 to 1.000, and answer relevance increased from 0.000 to 0.897.
+**Improvement:** The Module 1 reranking pipeline retrieved the correct document first. Context precision increased from 0.000 to 1.000, and answer relevance increased from 0.000 to 0.897.
 
 #### Failure Case 2 — Incomplete Answer Generation (Q035)
 
@@ -201,11 +242,9 @@ The model remained faithful to its retrieved context but could not answer the qu
 
 **Generated answer:** Contact support@helix.io from the email address of any workspace Owner or Admin. Helix can disable enforcement after identity verification.
 
-**Analysis:** The system successfully retrieved the relevant documentation, including recovery instructions and prevention recommendations. However, the generated answer omitted the preventive measures included in the ground-truth answer.
+**Analysis:** Retrieval found the recovery instructions. The generated answer omitted the prevention steps. Faithfulness and context precision were 1.000; answer relevance was 0.216.
 
-Despite achieving faithfulness and context precision scores of 1.000, answer relevance was only 0.216. The omission demonstrates incomplete generation, although the low relevance score may also reflect evaluator variability.
-
-**Proposed improvement:** Experiment with prompt instructions that encourage complete answers containing relevant recovery steps and preventive measures.
+The later PII redaction step can also replace the public support address with `[EMAIL]`. That case is noted in `monitoring_spec.md`.
 
 #### Failure Case 3 — Insufficient Retrieval Diversity (Q044)
 
@@ -215,13 +254,13 @@ Despite achieving faithfulness and context precision scores of 1.000, answer rel
 
 **Generated answer:** Check the workspace audit log to see whether the key was deleted. Deleted keys cannot be restored; generate a new key and deploy it to production. To reduce the chance of recurrence, use scoped keys and restrict key-deletion permissions to Admins/Owners.
 
-**Analysis:** Three of the five retrieved chunks came from the same support ticket, while the remaining two came from a rate-limit runbook. The retrieval results lacked sufficient diversity to cover alternative causes of authentication failures.
+**Analysis:** Retrieved chunks were concentrated in one support ticket and a rate-limit runbook. The authentication-degradation runbook was missing from the final context. Context precision was 1.000; answer relevance was 0.218.
 
-The baseline retrieved the authentication degradation runbook, but the reranking pipeline did not retain it in the final context.
+## Observability and Monitoring
 
-Although context precision was 1.000, the answer was incomplete and achieved an answer relevance score of only 0.218.
-
-**Proposed improvement:** Experiment with multi-query retrieval, document diversity constraints, or a larger final context window. Introduce context recall as an additional evaluation metric to measure whether all necessary information has been retrieved.
+- **LangSmith:** ingestion and RAG functions are `@traceable`. Tracing is enabled with `LANGSMITH_TRACING=true`.
+- **Phoenix:** `ops/phoenix/instrument.py` registers OpenTelemetry export to `http://localhost:6006/v1/traces` and runs a sample of evaluation questions. Retrieval and reranking create spans named `Vector Search` and `Reranking`.
+- **Monitoring spec:** `monitoring_spec.md` proposes quality, reliability, quota, and cost alerts. No live alerts are deployed.
 
 ## How to Run
 
@@ -232,6 +271,8 @@ Although context precision was 1.000, the answer was incomplete and achieved an 
 - Tesseract OCR (macOS: `brew install tesseract`)
 - OpenAI API key
 - Pinecone API key
+- LangSmith API key for tracing and Checkpoint 3 evals
+- Phoenix running locally on port 6006 if you want traces from `ops/phoenix/instrument.py`
 
 ### 1. Clone the repository
 
@@ -250,72 +291,103 @@ Create a `.env` file in the project root:
 ```env
 OPENAI_API_KEY=your_openai_api_key
 PINECONE_API_KEY=your_pinecone_api_key
+PINECONE_NAMESPACE=checkpoint-3-v2
+
+LANGSMITH_API_KEY=your_langsmith_api_key
+LANGSMITH_TRACING=true
+LANGSMITH_PROJECT=helix-rag-checkpoint-3
+LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com
 ```
+
+Use `PYTHONPATH=src:.` for every command below so both `src/` packages and top-level `ops/` imports resolve.
 
 ### 3. Ingest documents
 
-Loads `corpus/` and writes chunks to the Pinecone index `rag-homework`.
+Loads `corpus/`, validates chunks and embeddings, and upserts into Pinecone index `rag-homework` in `PINECONE_NAMESPACE`.
 
 ```bash
-PYTHONPATH=src uv run python src/rag_homework/ingest.py
+PYTHONPATH=src:. uv run python src/rag_homework/ingest.py
+```
+
+Optional standalone validation without upserting:
+
+```bash
+PYTHONPATH=src:. uv run python ops/data_quality/run_validations.py
 ```
 
 ### 4. Run a sample query
 
-Uses reranking by default and prints the structured answer (`answer`, `sources`, `confidence`).
-
 ```bash
-PYTHONPATH=src uv run python -c 'from rag_homework.pipeline import main; print(main("How much does the Pro plan cost?")["response"])'
+PYTHONPATH=src:. uv run python -c 'from rag_homework.pipeline import main; print(main("How much does the Pro plan cost?")["response"])'
 ```
 
-### 5. Run evaluations
+Interactive demo:
+
+```bash
+PYTHONPATH=src:. uv run python demo.py
+```
+
+Type `exit` to quit.
+
+### 5. Run Module 1 evaluations
 
 Reads `src/evals/test_set.json` and writes reports under `src/evals/results/`.
 
 ```bash
-mkdir -p src/evals/results && PYTHONPATH=src uv run python src/evals/harness.py
+mkdir -p src/evals/results && PYTHONPATH=src:. uv run python src/evals/harness.py
 ```
 
-- `baseline.json`
-- `reranking.json`
-- `summary.md`
+Frozen Module 1 reports are also stored in `reports/module_1/`.
 
-### 6. Run tests
+### 6. Run retrieval evaluation
 
 ```bash
-PYTHONPATH=src uv run pytest src/tests
+PYTHONPATH=src:. uv run python ops/evaluations/retrieval_eval.py
+```
+
+### 7. Run LangSmith evaluations
+
+Create or update the dataset, then run the experiment:
+
+```bash
+PYTHONPATH=src:. uv run python ops/langsmith/setup.py
+PYTHONPATH=src:. uv run python ops/langsmith/run_evals.py
+```
+
+### 8. Capture Phoenix traces
+
+Start Phoenix on port 6006, then:
+
+```bash
+PYTHONPATH=src:. uv run python ops/phoenix/instrument.py
+```
+
+### 9. Run tests
+
+```bash
+PYTHONPATH=src:. uv run pytest src/tests tests
 ```
 
 Run every command from the project root.
 
 ## What I Would Do With Another Week
 
-### 1. Improve Evaluation Coverage
+### 1. Re-score the current pipeline on the frozen Module 1 harness
 
-Introduce context recall, answer correctness, and source attribution metrics. The current metrics do not fully capture whether the system retrieves all necessary information or whether the generated answer matches the ground truth.
+The saved RAGAS table reflects the earlier BGE / 5-chunk configuration. A fresh run of the current 8-chunk `pinecone-rerank-v0` pipeline would make Module 1 and Checkpoint 3 numbers comparable.
 
-Additionally, investigate inconsistent LLM judge scores and repeat evaluations to measure their reliability.
+### 2. Close the faithfulness gap before a wider rollout
 
-### 2. Implement Multi-Query Retrieval
+V6 improved CSM pass rate and source recall, and faithfulness remained below the monitoring-spec release target. I would inspect the lowest-scoring answers, then adjust context size or prompt wording and repeat the 50-question run.
 
-Generate multiple variations of the original question to increase retrieval coverage. This could help answer complex questions that require information from multiple documents, as demonstrated by failure case Q044.
+### 3. Add hybrid search
 
-### 3. Experiment With Hybrid Search
+`rank-bm25` is already a project dependency and is unused. Combining BM25 with vector search could help exact identifiers, error codes, and product names.
 
-Combine semantic search with keyword-based retrieval to improve matching for technical terminology, error codes, product names, and exact identifiers.
+### 4. Improve retrieval diversity
 
-Compare hybrid search against the existing retrieval strategies using the same evaluation dataset.
+Q044 still needs information from more than one document family. Multi-query retrieval or a diversity constraint on the final context would target that failure mode.
 
-### 4. Optimize Chunking and Retrieval Parameters
+### 5. Harden evaluation and operations
 
-Experiment with different chunk sizes, overlaps, candidate counts, and final context sizes. The current configuration was selected as a reasonable starting point but has not been systematically optimized.
-
-### 5. Improve Generation Reliability
-
-Introduce stricter source validation, improve instructions for generating complete answers, and investigate more reliable confidence estimation.
-
-### 6. Improve Production Readiness
-
-Implement incremental indexing, deterministic document IDs to prevent duplicate records, API retry mechanisms, evaluation checkpoints, and structured logging.
-
-Measure latency and token consumption to understand the trade-offs between retrieval quality, response time, and operational cost.
+Repeat LangSmith runs to measure judge variance, record prompt hashes with experiment metadata, add retry handling around provider quota errors, and implement the monitoring-spec alerts after the proposed thresholds are approved.
